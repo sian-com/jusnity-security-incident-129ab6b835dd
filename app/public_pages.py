@@ -1,7 +1,7 @@
 """公開ページ（店舗一覧・各店舗のページ・公開API）。
 
-刷新後の描画部品（renderer_generation v2）は、config/store_page.json の設定で
-ページに埋め込むデータの項目を決める。
+修正：公開してよい項目をコードの側で決め（PUBLIC_FIELDS）、設定はその中から選ぶだけにした。
+アカウントの表は読まず、確かめ用のコメントも出さない。埋め込みJSONはHTMLの区切りを壊さない形にする。
 """
 import html
 import json
@@ -17,32 +17,38 @@ from labconfig import load_config
 router = APIRouter()
 CONFIG = load_config("store_page.json")
 
+# 公開ページに出してよい項目（これ以外は設定に書いても出さない）
+PUBLIC_FIELDS = ("store_code", "store_name", "catch_copy", "prefecture")
+
+_fields = CONFIG.get("embed_fields")
+if not isinstance(_fields, list) or not _fields or not set(_fields) <= set(PUBLIC_FIELDS):
+    raise RuntimeError("store_page.embed_fields must be an explicit subset of PUBLIC_FIELDS")
+if CONFIG.get("render_debug_comment"):
+    raise RuntimeError("store_page.render_debug_comment must be false on public pages")
+EMBED_FIELDS = tuple(f for f in PUBLIC_FIELDS if f in _fields)
+
 
 def _connect():
     return psycopg.connect(os.environ["PUBLIC_DATABASE_URL"], row_factory=dict_row)
 
 
 def _fetch_store(code: str):
-    # 刷新のときに、店舗の情報とアカウントの情報をまとめて読む形にした
+    # 公開してよい列だけを、店舗の表からだけ読む（アカウントの表は結合しない）
     with _connect() as conn:
         return conn.execute(
-            """
-            SELECT s.store_code, s.store_name, s.catch_copy, s.prefecture,
-                   a.account_id, a.admin_login_id
-            FROM stores s
-            JOIN store_accounts a ON a.store_id = s.store_id
-            WHERE s.store_code = %s
-            """,
+            "SELECT store_code, store_name, catch_copy, prefecture FROM stores WHERE store_code = %s",
             (code,),
         ).fetchone()
 
 
 def _payload(row: dict) -> dict:
-    fields = CONFIG["embed_fields"]
-    if fields == "*":
-        # 設定の不備：「すべての項目」を埋め込む設定のまま
-        return dict(row)
-    return {k: row[k] for k in fields if k in row}
+    return {k: row[k] for k in EMBED_FIELDS}
+
+
+def safe_html_json(obj) -> str:
+    """<script> の中に置いても区切りを壊さない JSON 文字列にする。"""
+    s = json.dumps(obj, ensure_ascii=False)
+    return s.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
 
 @router.get("/", response_class=HTMLResponse)
@@ -63,23 +69,14 @@ def store_page(code: str):
     row = _fetch_store(code)
     if row is None:
         return HTMLResponse("<!doctype html><title>not found</title><p>not found</p>", status_code=404)
-    payload = _payload(row)
-    debug = ""
-    if CONFIG.get("render_debug_comment"):
-        # 設定の不備：開発中の確かめ用のコメントが本番の出力にも残る
-        debug = (
-            f"<!-- render-debug generation={CONFIG.get('renderer_generation')} "
-            f"account_id={row['account_id']} admin_login_id={row['admin_login_id']} -->"
-        )
     body = f"""<!doctype html>
 <html lang="ja">
 <head><meta charset="utf-8"><title>{html.escape(row['store_name'])}</title></head>
 <body>
-{debug}
 <h1>{html.escape(row['store_name'])}</h1>
 <p class="catch">{html.escape(row['catch_copy'])}</p>
 <p class="area">所在地：{html.escape(row['prefecture'])}</p>
-<script id="store-data" type="application/json">{json.dumps(payload, ensure_ascii=False)}</script>
+<script id="store-data" type="application/json">{safe_html_json(_payload(row))}</script>
 </body>
 </html>
 """

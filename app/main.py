@@ -10,7 +10,7 @@ import public_pages
 import seller_auth
 
 SERVICE = "lab-store-portal"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 
 
 @asynccontextmanager

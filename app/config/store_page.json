@@ -1,5 +1,5 @@
 {
   "renderer_generation": "v2",
-  "embed_fields": "*",
-  "render_debug_comment": true
+  "embed_fields": ["store_code", "store_name", "catch_copy", "prefecture"],
+  "render_debug_comment": false
 }

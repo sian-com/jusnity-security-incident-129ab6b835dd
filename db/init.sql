@@ -61,5 +61,23 @@ INSERT INTO orders (order_id, store_id, order_code, buyer_name, buyer_phone, buy
     (5, 4, 'OD-5005', '吉田 翔',   '090-0000-0025', '東京都サンプル区演習町2-2-2', '小さな本棚', 8800);
 
 -- ===== アプリが使うDBロール =====
--- 設定の不備：公開ページ用もログイン・監視用も、同じスーパーユーザーのロールで接続している
-CREATE ROLE lab_app LOGIN SUPERUSER PASSWORD 'lab_app_demo_pass';
+-- 修正：スーパーユーザーをやめ、公開ページ用（lab_public_reader）とログイン・監視用（lab_app）を分ける
+CREATE ROLE lab_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'lab_app_demo_pass';
+CREATE ROLE lab_public_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'lab_public_reader_demo_pass';
+
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+REVOKE CONNECT, TEMPORARY ON DATABASE lab_store_portal FROM PUBLIC;
+GRANT CONNECT ON DATABASE lab_store_portal TO lab_app, lab_public_reader;
+GRANT USAGE ON SCHEMA public TO lab_app, lab_public_reader;
+
+-- 公開ページ用：店舗の表の公開してよい列だけを読める（アカウント・注文・監視の表は読めない）
+GRANT SELECT (store_code, store_name, catch_copy, prefecture) ON stores TO lab_public_reader;
+
+-- ログイン・監視用：照合に要る列と、自分の店舗の注文の表示に要る列だけ
+GRANT SELECT (store_id, store_code) ON stores TO lab_app;
+GRANT SELECT (account_id, store_id, admin_login_id, password_hash) ON store_accounts TO lab_app;
+GRANT SELECT (order_id, store_id, order_code, buyer_name, buyer_phone, buyer_address, item_name, amount) ON orders TO lab_app;
+-- 監視の記録は書き足すだけ（読み出し・書き換え・削除はできない）
+GRANT INSERT (page_path, finding_kind, masked_value) ON exposure_alerts TO lab_app;
+GRANT USAGE ON SEQUENCE exposure_alerts_alert_id_seq TO lab_app;

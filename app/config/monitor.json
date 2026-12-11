@@ -1,5 +1,6 @@
 {
-  "interval_seconds": 3,
-  "targets": ["/"],
-  "forbidden_words": ["password"]
+  "interval_seconds": 2,
+  "scan_top_page": true,
+  "scan_store_pages": true,
+  "scan_store_api": true
 }

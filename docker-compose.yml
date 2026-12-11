@@ -1,4 +1,4 @@
-name: jusnity-lab-d134-main
+name: jusnity-lab-d134-solution
 
 services:
   db:
@@ -9,6 +9,8 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_store_portal"]
       interval: 2s
@@ -18,15 +20,18 @@ services:
   app:
     build: ./app
     environment:
-      # 設定の不備：公開ページ用の接続も、ログイン・監視用の接続も同じスーパーユーザー
-      PUBLIC_DATABASE_URL: postgresql://lab_app:lab_app_demo_pass@db:5432/lab_store_portal
+      # 修正：公開ページ用は列を絞った lab_public_reader、ログイン・監視用は lab_app（どちらもスーパーユーザーでない）
+      PUBLIC_DATABASE_URL: postgresql://lab_public_reader:lab_public_reader_demo_pass@db:5432/lab_store_portal
       DATABASE_URL: postgresql://lab_app:lab_app_demo_pass@db:5432/lab_store_portal
     depends_on:
       db:
         condition: service_healthy
-    # 設定の不備：ゲートウェイを通らないアプリ直通のポートがホスト側に開いたまま
-    ports:
-      - "127.0.0.1:${LAB_DIRECT_PORT:-23321}:8000"
+    # 修正：ホスト側にポートを出さない（ゲートウェイからだけ届く）
+    expose:
+      - "8000"
+    networks:
+      - frontend
+      - backend
 
   gateway:
     image: nginx:1.27-alpine
@@ -36,3 +41,10 @@ services:
       - app
     ports:
       - "127.0.0.1:${LAB_PORT:-23320}:8080"
+    networks:
+      - frontend
+
+networks:
+  frontend:
+  backend:
+    internal: true
