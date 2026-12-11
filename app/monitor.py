@@ -4,6 +4,7 @@
 いまDBに登録されている管理用IDがどれか1つでも含まれていたら exposure_alerts に記録する。
 記録には管理用IDをそのまま書かない（先頭と末尾だけを残して伏せる）。
 """
+import logging
 import os
 import threading
 import time
@@ -16,13 +17,16 @@ from labconfig import load_config
 
 CONFIG = load_config("monitor.json")
 SELF_BASE = "http://127.0.0.1:8000"
+logger = logging.getLogger("exposure-monitor")
 _started = False
 _reported: set[tuple[str, str]] = set()
 
 
 def mask(value: str) -> str:
-    if len(value) <= 8:
+    if len(value) < 8:
         return "****"
+    if len(value) < 12:
+        return value[:2] + "****" + value[-2:]
     return value[:4] + "****" + value[-4:]
 
 
@@ -44,6 +48,8 @@ def _targets(codes: list[str]) -> list[str]:
     paths = []
     if CONFIG.get("scan_top_page", True):
         paths.append("/")
+    if CONFIG.get("scan_store_api", True):
+        paths.append("/api/stores")
     for code in codes:
         if CONFIG.get("scan_store_pages", True):
             paths.append(f"/stores/{code}")
@@ -58,7 +64,11 @@ def scan_once() -> int:
         # 毎回読み直す（IDが変わっても、増えても追いかける）
         codes, watch = _load_watch_list(conn)
         for path in _targets(codes):
-            body = _fetch(path)
+            try:
+                body = _fetch(path)
+            except Exception as exc:
+                logger.warning("monitor fetch failed path=%s err=%s", path, exc)
+                continue
             body_lower = body.lower()
             for value in watch:
                 if value in body or value.lower() in body_lower:
@@ -80,8 +90,8 @@ def _loop() -> None:
         time.sleep(interval)
         try:
             scan_once()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("monitor scan failed err=%s", exc)
 
 
 def start() -> None:

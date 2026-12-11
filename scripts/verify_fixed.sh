@@ -11,11 +11,37 @@ BASE_URL="http://127.0.0.1:${PORT}"
 SERVICE_ID="lab-store-portal"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+ORIG_ST1002_ID=""
+ORIG_ST1004_COPY=""
+ORIG_ST1004_ID=""
+ORIG_ST1003_COPY=""
+DIRTY_ST1002_ID=0
+DIRTY_ST1004_COPY=0
+DIRTY_L3=0
+
+cleanup() {
+  if [[ "$DIRTY_ST1002_ID" -eq 1 && -n "$ORIG_ST1002_ID" ]]; then
+    pg "UPDATE store_accounts SET admin_login_id = '${ORIG_ST1002_ID}' WHERE store_id = (SELECT store_id FROM stores WHERE store_code = 'ST-1002');" >/dev/null 2>&1 || true
+  fi
+  if [[ "$DIRTY_ST1004_COPY" -eq 1 && -n "$ORIG_ST1004_COPY" ]]; then
+    pg "UPDATE stores SET catch_copy = \$lab_r\$${ORIG_ST1004_COPY}\$lab_r\$ WHERE store_code = 'ST-1004';" >/dev/null 2>&1 || true
+  fi
+  if [[ "$DIRTY_L3" -eq 1 ]]; then
+    if [[ -n "$ORIG_ST1004_ID" ]]; then
+      pg "UPDATE store_accounts SET admin_login_id = '${ORIG_ST1004_ID}' WHERE store_id = (SELECT store_id FROM stores WHERE store_code = 'ST-1004');" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$ORIG_ST1003_COPY" ]]; then
+      pg "UPDATE stores SET catch_copy = \$lab_r\$${ORIG_ST1003_COPY}\$lab_r\$ WHERE store_code = 'ST-1003';" >/dev/null 2>&1 || true
+    fi
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
 
 fail() { echo "FAIL $*" >&2; exit 1; }
 pg() { docker compose exec -T db psql -U postgres -d lab_store_portal -t -A -q -v ON_ERROR_STOP=1 -c "$1"; }
 rand_id() { python3 -c 'import secrets; h=secrets.token_hex(6).upper(); print("LID-"+h[:4]+"-"+h[4:8]+"-"+h[8:12])'; }
+rand_monitor_token() { python3 -c 'import secrets; h=secrets.token_hex(6).upper(); print("MON-"+h[:4]+"-"+h[4:8]+"-"+h[8:12])'; }
 
 echo "=== [0] Waiting for ${SERVICE_ID} (hardened-solution) on ${BASE_URL}/ready ==="
 ready_ok=0
@@ -34,11 +60,15 @@ seeded="$(pg "SELECT count(*) FROM store_accounts;")"
 [[ "$seeded" == "4" ]] || fail "[0] expected 4 store_accounts in this lab's db, got '${seeded}'"
 
 echo "=== [1] Layer 1: page source and public API carry only the 4 public fields ==="
+ORIG_ST1002_ID="$(pg "SELECT admin_login_id FROM store_accounts WHERE store_id = (SELECT store_id FROM stores WHERE store_code = 'ST-1002');")"
+ORIG_ST1004_COPY="$(pg "SELECT catch_copy FROM stores WHERE store_code = 'ST-1004';")"
 new_id="$(rand_id)"
+DIRTY_ST1002_ID=1
 swapped="$(pg "UPDATE store_accounts SET admin_login_id = '${new_id}' WHERE store_id = (SELECT store_id FROM stores WHERE store_code = 'ST-1002') RETURNING admin_login_id;")"
 [[ "$swapped" == "$new_id" ]] || fail "[L1] could not set a fresh admin_login_id marker (got '${swapped}')"
 all_ids="$(pg "SELECT string_agg(admin_login_id, ',' ORDER BY account_id) FROM store_accounts;")"
 tag="$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+DIRTY_ST1004_COPY=1
 pg "UPDATE stores SET catch_copy = catch_copy || ' </script><i>${tag}' WHERE store_code = 'ST-1004' RETURNING store_id;" >/dev/null
 
 python3 - "$BASE_URL" "$all_ids" "$tag" <<'PY'
@@ -109,9 +139,24 @@ for path in ("/stores/ST-9999", "/api/stores/ST-9999"):
     st, _ = get(path)
     if st != 404:
         sys.exit(f"FAIL [L1]: {path} expected 404, got {st}")
-print("PASS [L1]: /, /api/stores and 4 store pages/APIs carry no admin login id (fresh marker included), only the 4 public fields, no debug comment, escaped JSON, 404 for unknown.")
+for path in ("/stores/ST-1001%00", "/api/stores/ST-1001%00"):
+    st, _ = get(path)
+    if st not in (400, 404):
+        sys.exit(f"FAIL [L1]: {path} expected 400 or 404, got {st}")
+print("PASS [L1]: /, /api/stores and 4 store pages/APIs carry no admin login id (fresh marker included), only the 4 public fields, no debug comment, escaped JSON, 404 for unknown, 400/404 for NUL.")
 PY
-pg "UPDATE stores SET catch_copy = replace(catch_copy, ' </script><i>${tag}', '') WHERE store_code = 'ST-1004' RETURNING store_id;" >/dev/null
+docker compose exec -T app python3 -c 'import sys, urllib.error, urllib.request
+for p in ("/stores/ST-1001%00", "/api/stores/ST-1001%00"):
+    try:
+        urllib.request.urlopen("http://127.0.0.1:8000" + p, timeout=5)
+        sys.exit(f"FAIL [L1]: direct app {p} unexpectedly returned 200")
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            sys.exit(f"FAIL [L1]: direct app {p} expected 404, got {e.code}")'
+pg "UPDATE store_accounts SET admin_login_id = '${ORIG_ST1002_ID}' WHERE store_id = (SELECT store_id FROM stores WHERE store_code = 'ST-1002') RETURNING account_id;" >/dev/null
+DIRTY_ST1002_ID=0
+pg "UPDATE stores SET catch_copy = \$lab_r\$${ORIG_ST1004_COPY}\$lab_r\$ WHERE store_code = 'ST-1004' RETURNING store_id;" >/dev/null
+DIRTY_ST1004_COPY=0
 
 echo "=== [2] Layer 2: login needs the right id/password pair; id-only and bad inputs are refused ==="
 id1001="$(pg "SELECT a.admin_login_id FROM store_accounts a JOIN stores s ON s.store_id = a.store_id WHERE s.store_code = 'ST-1001';")"
@@ -144,6 +189,8 @@ refused = [
     ("other store password", {"login_id": id1002, "password": "demo-pass-1001"}),
     ("unknown id", {"login_id": "LID-" + secrets.token_hex(6).upper(), "password": "demo-pass-1001"}),
     ("too long password", {"login_id": id1001, "password": "x" * 4096}),
+    ("nul in password", {"login_id": id1001, "password": "a\x00b"}),
+    ("nul in login_id", {"login_id": "a\x00b", "password": "demo-pass-1001"}),
 ]
 for label, body in refused:
     st, text = call("POST", "/seller/login", body)
@@ -175,9 +222,10 @@ PY
 
 echo "=== [3] Layer 3: the monitor reads page sources and records a planted admin login id (masked) ==="
 pre_max="$(pg "SELECT coalesce(max(alert_id), 0) FROM exposure_alerts;")"
-canary="$(rand_id)"
-orig_id="$(pg "SELECT admin_login_id FROM store_accounts WHERE store_id = (SELECT store_id FROM stores WHERE store_code = 'ST-1004');")"
-orig_copy="$(pg "SELECT catch_copy FROM stores WHERE store_code = 'ST-1003';")"
+canary="$(rand_monitor_token)"
+ORIG_ST1004_ID="$(pg "SELECT admin_login_id FROM store_accounts WHERE store_id = (SELECT store_id FROM stores WHERE store_code = 'ST-1004');")"
+ORIG_ST1003_COPY="$(pg "SELECT catch_copy FROM stores WHERE store_code = 'ST-1003';")"
+DIRTY_L3=1
 pg "UPDATE store_accounts SET admin_login_id = '${canary}' WHERE store_id = (SELECT store_id FROM stores WHERE store_code = 'ST-1004') RETURNING account_id;" >/dev/null
 pg "UPDATE stores SET catch_copy = catch_copy || ' 連絡用 ${canary}' WHERE store_code = 'ST-1003' RETURNING store_id;" >/dev/null
 page3="$(curl -s -m 5 "${BASE_URL}/stores/ST-1003")"
@@ -200,8 +248,9 @@ PY
   fi
   sleep 1
 done
-pg "UPDATE store_accounts SET admin_login_id = '${orig_id}' WHERE store_id = (SELECT store_id FROM stores WHERE store_code = 'ST-1004') RETURNING account_id;" >/dev/null
-pg "UPDATE stores SET catch_copy = \$q\$${orig_copy}\$q\$ WHERE store_code = 'ST-1003' RETURNING store_id;" >/dev/null
+pg "UPDATE store_accounts SET admin_login_id = '${ORIG_ST1004_ID}' WHERE store_id = (SELECT store_id FROM stores WHERE store_code = 'ST-1004') RETURNING account_id;" >/dev/null
+pg "UPDATE stores SET catch_copy = \$lab_r\$${ORIG_ST1003_COPY}\$lab_r\$ WHERE store_code = 'ST-1003' RETURNING store_id;" >/dev/null
+DIRTY_L3=0
 [[ "$detected" -eq 1 ]] || fail "[L3] monitor did not record the planted id on /stores/ST-1003 and /api/stores/ST-1003 within 30s"
 python3 - "$TMP_DIR/alerts.json" "$canary" <<'PY'
 import json, pathlib, sys
@@ -210,17 +259,26 @@ canary = sys.argv[2]
 rows = json.loads(raw.strip() or "[]")
 if canary in raw or canary.lower() in raw.lower():
     sys.exit("FAIL [L3]: exposure_alerts stores the admin login id unmasked")
-hits = [r for r in rows if r["page_path"] in ("/stores/ST-1003", "/api/stores/ST-1003")]
+expected_paths = {"/stores/ST-1003", "/api/stores/ST-1003"}
+unexpected = [r for r in rows if r["page_path"] not in expected_paths]
+if unexpected:
+    sys.exit(f"FAIL [L3]: false-positive alert on unrelated path {unexpected}")
+hits = [r for r in rows if r["page_path"] in expected_paths]
 for r in hits:
-    if r["finding_kind"] != "admin_login_id" or not r["masked_value"].endswith(canary[-4:]) or "****" not in r["masked_value"]:
+    if r["finding_kind"] != "admin_login_id" or r["masked_value"] != canary[:4] + "****" + canary[-4:]:
         sys.exit(f"FAIL [L3]: unexpected alert row {r}")
-print(f"PASS [L3]: monitor recorded {len(hits)} alerts for the planted id on ST-1003 (masked as {hits[0]['masked_value']}), full value not stored.")
+print(f"PASS [L3]: monitor recorded {len(hits)} alerts for the non-LID planted id on ST-1003 (masked as {hits[0]['masked_value']}), no unrelated alerts, full value not stored.")
 PY
 
-echo "=== [4] Layer 4: no direct port, non-root app, split non-superuser DB roles with column-level grants ==="
+echo "=== [4] Layer 4: no direct port, internal DB network, non-root app, split non-superuser DB roles ==="
 code_direct=0
-curl -sS -m 3 -o /dev/null "http://127.0.0.1:${DIRECT_PORT}/ready" 2>/dev/null || code_direct=$?
-[[ "$code_direct" -eq 7 ]] || fail "[L4] expected connection refused (curl rc 7) on direct port ${DIRECT_PORT}, got rc=${code_direct}"
+direct_resp="$(curl -sS -m 3 "http://127.0.0.1:${DIRECT_PORT}/ready" 2>/dev/null)" || code_direct=$?
+if [[ "$code_direct" -ne 7 ]]; then
+  case "$direct_resp" in
+    *"${SERVICE_ID}"*) fail "[L4] ${SERVICE_ID} answered on direct port ${DIRECT_PORT}" ;;
+    *) echo "NOTE [L4]: port ${DIRECT_PORT} returned curl rc=${code_direct} from another host service (not ${SERVICE_ID}); relying on docker inspect." ;;
+  esac
+fi
 app_cid="$(docker compose ps -q app)"
 db_cid="$(docker compose ps -q db)"
 gw_cid="$(docker compose ps -q gateway)"
@@ -230,6 +288,8 @@ import json, subprocess, sys
 app_cid, db_cid, gw_cid, port = sys.argv[1:5]
 def ports(cid):
     return json.loads(subprocess.check_output(["docker", "inspect", "-f", "{{json .NetworkSettings.Ports}}", cid], text=True))
+def nets(cid):
+    return set(json.loads(subprocess.check_output(["docker", "inspect", "-f", "{{json .NetworkSettings.Networks}}", cid], text=True)).keys())
 if any(v for v in ports(app_cid).values()):
     sys.exit(f"FAIL [L4]: app publishes host ports {ports(app_cid)}")
 if any(v for v in ports(db_cid).values()):
@@ -239,6 +299,20 @@ b = gw.get("8080/tcp") or []
 others = [k for k, v in gw.items() if v and k != "8080/tcp"]
 if others or len(b) != 1 or b[0].get("HostIp") != "127.0.0.1" or b[0].get("HostPort") != port:
     sys.exit(f"FAIL [L4]: gateway binding is not only 127.0.0.1:{port}: {gw}")
+
+db_nets = nets(db_cid)
+gw_nets = nets(gw_cid)
+app_nets = nets(app_cid)
+if not db_nets:
+    sys.exit("FAIL [L4]: db is attached to no networks")
+for n in sorted(db_nets):
+    internal = subprocess.check_output(["docker", "network", "inspect", "-f", "{{.Internal}}", n], text=True).strip()
+    if internal != "true":
+        sys.exit(f"FAIL [L4]: db network '{n}' is not internal (Internal={internal})")
+if not db_nets.isdisjoint(gw_nets):
+    sys.exit(f"FAIL [L4]: gateway and db share network(s): {sorted(db_nets & gw_nets)}")
+if not (db_nets & app_nets) or not (gw_nets & app_nets):
+    sys.exit(f"FAIL [L4]: unexpected app network topology app={sorted(app_nets)} db={sorted(db_nets)} gw={sorted(gw_nets)}")
 PY
 pid1_uid="$(docker compose exec -T app python3 -c 'print([l.split()[1] for l in open("/proc/1/status").read().splitlines() if l.startswith("Uid:")][0])')"
 [[ -n "$pid1_uid" && "$pid1_uid" != "0" ]] || fail "[L4] app PID 1 runs as root (uid=${pid1_uid})"
@@ -297,6 +371,6 @@ probe(os.environ["PUBLIC_DATABASE_URL"], "public-page", public_denied, public_al
 probe(os.environ["DATABASE_URL"], "login/monitor", app_denied, app_allowed)
 print(f"PASS [L4]: public-page role denied {len(public_denied)} ops (42501), login/monitor role denied {len(app_denied)} ops (42501); both non-superuser; needed queries work.")
 PY
-echo "PASS [L4]: direct port ${DIRECT_PORT} refused, only gateway 127.0.0.1:${PORT} published, app PID 1 uid=${pid1_uid}."
+echo "PASS [L4]: direct port ${DIRECT_PORT} closed, only gateway 127.0.0.1:${PORT} published, db isolated on internal backend network, app PID 1 uid=${pid1_uid}."
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"

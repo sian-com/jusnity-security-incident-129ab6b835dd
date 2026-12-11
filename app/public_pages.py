@@ -33,6 +33,8 @@ def _connect():
 
 
 def _fetch_store(code: str):
+    if not code or len(code) > 64 or "\x00" in code:
+        return None
     # 公開してよい列だけを、店舗の表からだけ読む（アカウントの表は結合しない）
     with _connect() as conn:
         return conn.execute(

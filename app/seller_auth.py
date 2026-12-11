@@ -46,6 +46,8 @@ async def login(request: Request):
         return _invalid()
     if not (0 < len(login_id) <= MAX_LEN and 0 < len(password) <= MAX_LEN):
         return _invalid()
+    if "\x00" in login_id or "\x00" in password:
+        return _invalid()
     with _connect() as conn:
         row = conn.execute(
             "SELECT account_id, store_id FROM store_accounts "
