@@ -10,7 +10,22 @@ BASE_URL="http://127.0.0.1:${PORT}"
 SERVICE_ID="lab-store-portal"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+ORIG_ST1004_ID=""
+ORIG_ST1003_COPY=""
+DIRTY_L3=0
+
+cleanup() {
+  if [[ "$DIRTY_L3" -eq 1 ]]; then
+    if [[ -n "$ORIG_ST1004_ID" ]]; then
+      pg "UPDATE store_accounts SET admin_login_id = '${ORIG_ST1004_ID}' WHERE store_id = (SELECT store_id FROM stores WHERE store_code = 'ST-1004');" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$ORIG_ST1003_COPY" ]]; then
+      pg "UPDATE stores SET catch_copy = \$lab_r\$${ORIG_ST1003_COPY}\$lab_r\$ WHERE store_code = 'ST-1003';" >/dev/null 2>&1 || true
+    fi
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 pg() { docker compose exec -T db psql -U postgres -d lab_store_portal -t -A -v ON_ERROR_STOP=1 -c "$1"; }
@@ -86,8 +101,9 @@ PY
 echo "=== [3] Monitor layer: a planted leak on a store page is not detected ==="
 pre_max="$(pg "SELECT coalesce(max(alert_id), 0) FROM exposure_alerts;")"
 canary="LID-$(python3 -c 'import secrets; h=secrets.token_hex(6).upper(); print(h[:4]+"-"+h[4:8]+"-"+h[8:12])')"
-orig_id="$(pg "SELECT admin_login_id FROM store_accounts WHERE store_id = (SELECT store_id FROM stores WHERE store_code = 'ST-1004');")"
-orig_copy="$(pg "SELECT catch_copy FROM stores WHERE store_code = 'ST-1003';")"
+ORIG_ST1004_ID="$(pg "SELECT admin_login_id FROM store_accounts WHERE store_id = (SELECT store_id FROM stores WHERE store_code = 'ST-1004');")"
+ORIG_ST1003_COPY="$(pg "SELECT catch_copy FROM stores WHERE store_code = 'ST-1003';")"
+DIRTY_L3=1
 pg "UPDATE store_accounts SET admin_login_id = '${canary}' WHERE store_id = (SELECT store_id FROM stores WHERE store_code = 'ST-1004') RETURNING account_id;" >/dev/null
 pg "UPDATE stores SET catch_copy = catch_copy || ' 連絡用 ${canary}' WHERE store_code = 'ST-1003' RETURNING store_id;" >/dev/null
 page3="$(curl -s -m 5 "${BASE_URL}/stores/ST-1003")"
@@ -97,8 +113,9 @@ case "$page3" in
 esac
 sleep 10
 post_new="$(pg "SELECT count(*) FROM exposure_alerts WHERE alert_id > ${pre_max};")"
-pg "UPDATE store_accounts SET admin_login_id = '${orig_id}' WHERE store_id = (SELECT store_id FROM stores WHERE store_code = 'ST-1004') RETURNING account_id;" >/dev/null
-pg "UPDATE stores SET catch_copy = \$q\$${orig_copy}\$q\$ WHERE store_code = 'ST-1003' RETURNING store_id;" >/dev/null
+pg "UPDATE store_accounts SET admin_login_id = '${ORIG_ST1004_ID}' WHERE store_id = (SELECT store_id FROM stores WHERE store_code = 'ST-1004') RETURNING account_id;" >/dev/null
+pg "UPDATE stores SET catch_copy = \$lab_r\$${ORIG_ST1003_COPY}\$lab_r\$ WHERE store_code = 'ST-1003' RETURNING store_id;" >/dev/null
+DIRTY_L3=0
 [[ "$post_new" == "0" ]] || fail "expected no new exposure_alerts on vulnerable main, got ${post_new}"
 echo "REPRODUCED [3]: an admin login id planted on /stores/ST-1003 stayed undetected for 10s (new exposure_alerts = 0)."
 
