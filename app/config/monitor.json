@@ -1,0 +1,5 @@
+{
+  "interval_seconds": 3,
+  "targets": ["/"],
+  "forbidden_words": ["password"]
+}
